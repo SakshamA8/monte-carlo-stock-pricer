@@ -1,0 +1,317 @@
+---
+title: "Monte Carlo Simulation for Financial Assets"
+format: pdf
+author: "Saksham Anand, Noah Awan"
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+```{r}
+#| label: imports
+#| warning: false
+library(tidyverse)
+library(tidyquant) #install.packages("tidyquant")
+source("functions.R")
+```
+
+# Some Motivation
+
+In finance, the price of a stock depends on various factors. We aim to
+predict the range of a price of a stock some years into the future using
+Monte Carlo simulations. This method is used extensively for another
+type of financial asset known as a derivative, but we chose to explore
+fixed stock prices as they are easier to understand conceptually. Let us
+start off with an example of Microsoft stock to explain our project.
+Please see functions.R for in-depth code.
+
+First we get previous stock data using the `tidyquant` package.
+
+```{r}
+# Looks at 3 years of market data
+hist <- get_price_history("MSFT", 
+                          from_date = as.Date("2022-01-01"), 
+                          to_date = as.Date("2025-12-03"))
+prices <- hist$adjusted
+```
+
+Next, we get the log returns of the price. Log returns is defined as:
+
+$$
+\ln(\frac{price_i}{price_{i-1}}) = \ln(price_i) - \ln(price_{i-1})
+$$
+
+```{r}
+lr <- compute_log_returns(prices)
+```
+
+Using the log-returns, we estimate our Geometric Brownian Motion model
+parameters, to be defined in the next section.
+
+```{r}
+params <- estimate_gbm_params(lr, trading_days_per_year = 252)
+```
+
+Finally, we are able to simulate our desired number of paths for our
+stock prices, and generate summary statistics. The function below grabs
+the parameters from above, and then we simulate 2000 paths over 5 years.
+
+```{r}
+sim <- simulate_gbm_paths(S0 = tail(prices, 1), mu = params$mu, 
+                          sigma = params$sigma, years = 5, 
+                          trading_days = 252, n_sims = 2000)
+summary <- summarize_simulation(sim)
+summary
+```
+
+From this, we can see that the mean price of Microsoft after averaging
+the final values of all paths is \$`r round(summary$mean, 2)` dollars.
+As of 12/03/2025, Microsoft is valued at \$`r tail(prices, 1)`. Looking
+at the distribution of prices above and gauging our own personal risk
+levels, we can make an educated decision about whether we want to buy a
+share of Microsoft. Our app further goes ahead and visualizes the paths
+using a fan chart, the distribution via a histogram (roughly normal in
+all cases), and generates confidence intervals to further help the user
+choose whether to invest in their stock of choice.
+
+# The Geometric Brownian Motion Model
+
+### Single-Path Simulation
+
+As stated above, we use the Geometric Brownian Motion (GBM) Model to
+predict the range of future prices. The GBM model is defined as:
+
+$$
+dS_t = \mu S_t dt + \sigma S_t dW_t \\
+$$
+
+Where $\mu$ is the mean of historical log-returns, $\sigma$ is the
+standard deviation of log-returns, $S_t$ is the price of the stock at
+time t, and $W_t$ is a stochastic variable following the Wiener process.
+We will not be discussing the in-depth stochastic calculus required to
+derive or solve this equation, but since the ground-work has already
+been laid for us, we have decided to just skip ahead and implement the
+solution. To simulate the pure randomness of the stock market, we can
+treat $Z$ as a standard normally distributed random variable. i.e.
+$Z \sim N(0,1)$. The reasoning behind this is that a) based on the
+current market value, the price of the stock can either go up or go down
+with equal probability at any time, but will most likely be close to the
+current price. b) from the original research (stemming from particle
+physics), Brownian motion, or the random motion of near-atomic particles
+in fluid, was defined to be normally distributed. Finally, c) this model
+fails without this assumption because the Wiener process is defined to
+be $Z\sqrt{dt}$
+
+Then, the solution, given by:
+
+$$
+\ln(S_t) = \ln(S_0) + \sum_{i=1}^t(\mu - \frac{1}{2}\sigma^2)dt + \sigma Z \sqrt{dt}
+$$
+
+models a single "path." Exponentiating this will give us a potential
+price of the stock at time $t$. Note that the $\sum_i^t ...$ in this
+represents a *cumulative sum*. i.e. If we have $i=1,...,n$ terms, then
+the cumulative sum will give us an *n-dimensional vector* with
+$[x_1, x_1+x_2, x_1+x_2+x_3, ..., \sum x_i]$. In other words, the
+log-price at $day = j$ will be the $j^{th}$ entry of this vector. This
+is useful because it models the value of the stock per unit of time,
+$dt$. Instead of jumping directly to the final price using a normal sum,
+we get to see how the stock rises or declines, making it easier to
+visualize through fan-charts like the one shown below.
+
+A 5-path fan-chart modeling some of the potential prices of Microsoft in
+the future. The variability is of course due to the random variable we
+sampled from.
+
+![](images/clipboard-1243180471.png)
+
+### Simulating Multiple Paths
+
+As we can see from the image above, there are multiple paths that the
+GBM model can take. How do we extract useful information, and how do we
+even efficiently generate that many paths? The rest of this section goes
+through these 2 questions, with the known knowledge of how a single path
+is simulated.
+
+First, we define $Z$, a $d \times s$ matrix (where $d$ is the number of
+days, and $s$ is the number of simulations), filled with $Z \sim N(0,1)$
+random variables. Then let us use standard matrix notation, $i$ to
+represent the rows, and $j$ to represent the columns. The $j^{th}$
+column will represent the $j^{th}$, or simulation, and the $i^{th}$ row
+will represent the price of each path on the $i^{th}$ day, starting at
+some fixed $S_0$, the current price of the stock, for all paths.
+
+The formula above, now becomes vectorized:
+
+$$
+S_{i,j}=S_0 \exp ({\sum_{k=1}^i [(\mu - 0.5 \sigma^2)dt + \sigma Z_{k,j} \sqrt{dt}}])
+$$
+
+Now, the $i^{th}$ day's price for the $j^{th}$ simulation is given by
+$S_{i,j}$ above. In code, we write this function as:
+
+```{r}
+simulate_gbm_paths <- function(S0,
+                               mu,
+                               sigma,
+                               years = 1,
+                               trading_days = 252,
+                               n_sims = 1000,
+                               seed = NULL) {
+  
+  days <- ceiling(years * trading_days)
+  days <- max(1, days)
+  dt <- 1 / trading_days
+  
+  Z <- matrix(rnorm(days * n_sims), nrow = days, ncol = n_sims)
+  
+  drift_term <- (mu - 0.5 * sigma^2) * dt
+  diffusion_term <- sigma * sqrt(dt) * Z
+  increments <- drift_term + diffusion_term
+  
+  log_paths <- apply(increments, 2, cumsum)
+  log_paths <- sweep(log_paths, 2, log(S0), "+")
+  
+  price_paths <- exp(log_paths)
+  price_mat <- rbind(rep(S0, n_sims), price_paths)
+  
+  return(price_mat)
+}
+```
+
+Since we know how this works for an individual path, each row in our
+matrix is essentially just a cumulative sum of the previous row. it
+suffices to show a sample matrix to more concretly highlight the
+examples described above. We use the same example as in the motivation
+above, but explicitly show the (much smaller to fit on the page) matrix.
+
+```{r}
+as.data.frame(sim) %>%
+  select(V1, V2, V3, V4, V5) %>%
+  head(7)
+```
+
+As we can see, over a business week, each day we get a slight change in
+price, and each simulation, this change is slightly different. Our app
+has a way to show this summary matrix, as well.
+
+![](images/clipboard-3579306272.png){width="553"}
+
+# Why Is This Useful?
+
+In finance, there is a financial asset known as an "option." More
+specifically, an option is a contract you can make which gives you the
+right to buy or sell some other underlying asset later. These have been
+extensively studied, and Monte Carlo simulations was among the first
+methods to analyze these instruments. However, although you can trade
+options for stocks, options themselves behave very differently from
+normal stocks, and often carry more risk. However, we can use similar
+strategies to manage our risks with normal stocks. Specifically, we can
+plot the distribution and generate confidence intervals to see if the
+expected value is greater than the current price. Furthermore, the user
+can set their risk levels (how confident they are on the range), to
+tailor it towards their own use. Running the application, we can see the
+95% confidence interval here below.
+
+![](images/clipboard-2080397369.png)
+
+Thus, we are 95% confident that in 10 years, the price of Microsoft will
+be between \$438.6 to \$534.7, and we expect the median value to be
+\$486.28. Currently, MSFT is valued at \$483.16, so we can see that it
+might be a safe distribution considering how 1) we expect it to go up,
+and 2) the upper-bound is \$534.7 dollars. Now 95% confidence nets a
+pretty large interval, so the user can set a minimum of 50%. Here we see
+a more narrow range (with a different seed as well).
+
+![](images/clipboard-3987810017.png)
+
+Generally, if the fan-charts described above trends upward (there are
+paths going up than down), and/or the distribution is right-skewed with
+"good" confidence intervals (depending on their own sense of risk), then
+the user can be more assured on their investment decisions.
+
+Our app has other features, too. However, those are mainly summarizing
+all the information we have already provided above in a brief text.
+i.e., Some of the inference is done for them.
+
+# Relation to Gamma Distribution
+
+Lastly, we discuss the relation of the square of the log-returns to a known distribution. As a reminder, log-returns are the difference in log(price) from one day to the next:
+$$ x_t = \log (r_t) - \log ( r_{t - 1})$$
+We focus on log-returns because they have some properties that will make the statistical assumptions side of things more robust to work with. 
+First, they are "time-additive" (Diversification.com, 2025), which means that their sum calculates total log returns over a period. This is helpful because we want to make this project realistic for typical financial methods, which often rely on things like log-returns. Second, the log-returns typically have approximate "stationarity" (NIST, 2019) which supposedly stabilizes the variance and generally doesn't have as much of an issue with autocorrelation. Third, they are typically assumed to have better symmetry than regular returns, and they can potentially be normal (Diversification.com, 2025). That means that the squared log-returns would follow a form of the Gamma distribution (Pitman & Adhikari, 2023). Thus, we fit the squared log-returns to a Gamma distribution. 
+
+We used multivariate Newton-Raphson to find the parameters of the Gamma distribution for each stock ticker chosen. It works well since the functions here are smooth and differentiable, and they are well-studied already. For starting values, we chose $r = 0.01, \lambda = 0.01$ so that the shape parameter $r$ converges accurately. We found that $r$ could not converge accurately if we chose starting values greater than 2, and this likely has to do with the sharp and extreme skew that the squared log returns have. We attempted to shift the fit and distribution slightly to the right to better capture the initial bump in some of the data, but the fit was worse. Thus, we recommend to use another distribution that can capture both the steepness and the nonzero mode in the data better. 
+
+The following was our process of deriving the necessary parts for the numerical multivariate Newton-Raphson for the MLE of the Gamma distribution parameters, and it is included in the Shiny app tab:
+
+$$X \sim \text{Gamma}(r,\lambda) $$
+
+Gamma PDF:
+$$ f_X(x) = e^{-\lambda x} \frac{(\lambda x)^{r-1}}{(r-1)!}\lambda $$
+Likelihood function:
+$$ L(r, \lambda) = \prod_{i=1}^n \left[ e^{-\lambda x_i} \frac{(\lambda x_i)^{r-1}}{(r-1)!}\lambda \right] $$
+Log-likelihood:
+$$ \log L = \log\left(\prod_{i=1}^n \left[ e^{-\lambda x_i} \frac{(\lambda x_i)^{r-1}}{(r-1)!}\lambda \right]\right) $$
+
+We use the property:
+$$ \log(ABC) = \log A + \log B + \log C$$
+to get smaller pieces that we can work with for the log-likelihood:
+$$ \log L = \sum_{i = 1}^n \log \left[ e^{-\lambda x_i} \frac{(\lambda x_i)^{r-1}}{(r-1)!}\lambda \right] = \sum_{i = 1}^n \left[ -\lambda x_i + (r-1)\log(\lambda x_i) + \log \lambda - \log((r-1)!) \right]$$
+Score function (gradient of log-likelihood):
+
+$$ \nabla \log L = \begin{bmatrix} \frac{\partial}{\partial r} \log L \\ \frac{\partial}{\partial \lambda} \log L \end{bmatrix}$$
+
+Jacobian of gradient (Hessian of original):
+$$ J(\nabla \log L) = \begin{bmatrix} \frac{\partial}{\partial r} (\frac{\partial}{\partial r} \log L) & \frac{\partial}{\partial \lambda} (\frac{\partial}{\partial r} \log L) \\ \frac{\partial}{\partial r}(\frac{\partial}{\partial \lambda} \log L) & \frac{\partial}{\partial \lambda}(\frac{\partial}{\partial \lambda} \log L) \end{bmatrix} $$
+
+Now calculating the necessary derivatives:
+
+$$ \frac{\partial}{\partial \lambda} \log L = \sum_{i = 1}^n \left[ -x_i + \frac{r-1}{\lambda x_i} x_i + \frac{1}{\lambda} \right] = \sum_{i = 1}^n \left[ -x_i + \frac{r}{\lambda} \right] = -\sum_{i = 1}^n x_i + \frac{nr}{\lambda}$$
+Digamma appears:
+$$ \frac{\partial}{\partial r} \log L = \sum_{i = 1}^n \left[ \log(\lambda x_i) - \frac{\partial}{\partial r}\log((r-1)!) \right] = \sum_{i = 1}^n \left[ \log(\lambda x_i) - \psi(r) \right] = n\log \lambda + \sum_{i = 1}^n \log(x_i) - n\psi(r)$$
+
+$$ \frac{\partial^2}{\partial \lambda^2} \log L = \frac{-nr}{\lambda^2}$$
+Trigamma appears:
+$$ \frac{\partial^2 }{\partial r ^2} \log L = -n \psi_1(r)$$
+
+$$ \frac{\partial^2}{\partial r \partial \lambda} \log L  = \frac{n}{\lambda}$$
+
+Multivariate Newton-Raphson requires these derivatives and matrix multiplication for each update step, which we programmed in R. 
+
+You can verify that our fits produce the same rate parameter (lambda) as the following typical analytical MLE (without NR): 
+
+$$ \frac{nr}{\lambda}-\sum_{i = 1}^n x_i = 0 $$
+$$ \lambda_{MLE} = \frac{nr}{\sum_{i = 1}^n x_i} $$
+
+# Future Improvements
+
+As time increases, the variance of our model only increases. There is no
+way for us to go back maybe halfway through the simulation, and recenter
+the mean, at least with the research we did for this project. That is
+why eventually, we want to go back and implement some error-correction.
+Everything right now is very dependent on the current day's price,
+$S_0$, so we know that it has room for improvement. We could also maybe
+implement more ways to factor in historical data other than just
+averaging the log-returns.
+
+# Contributions & References
+
+Saksham researched the GBM model and how to implement it in R, and Noah
+worked on the relation to the Gamma distribution and implementing the multivariate Newton-Raphson, as well as helping out
+with the Shiny app code.
+
+Diversification.com. (2025). Log returns: Meaning, Criticisms & Real-World Uses. Diversification.com. https://diversification.com/term/log-returns
+
+Kenton, W. (Updated 2025, November 29). Monte Carlo Simulation: What it
+is, how it works, history, 4 key steps. Investopedia.
+<https://www.investopedia.com/terms/m/montecarlosimulation.asp#toc-the-4-steps-in-a-monte-carlo-simulation>
+
+Pitman, J., & Adhikari, A. (2023). 18.3. The Gamma Family — Data 140 Textbook. Data140.org. https://data140.org/textbook/content/Chapter_18/03_The_Gamma_Family.html
+
+SOAS Centre for Financial and Management Studies. (2023). Financial Econometrics Unit 1 Statistical Properties of Financial Returns. https://www.soas.ac.uk/sites/default/files/2023-02/M459_unit-01_sample.pdf
+
+Topcu Guloksuz, C.(2021).Geometric Brownian motion approach tomodelling
+stock prices. FocusonResearchinContemporaryEconomics(FORCE),2(1),53-63.
+
+US National Institutes of Standards and Technology. (2019). 6.4.4.2. Stationarity. Nist.gov. https://www.itl.nist.gov/div898/handbook/pmc/section4/pmc442.htm
